@@ -159,6 +159,11 @@
   explains why otherwise surprising work belongs in the PR, state that
   connection in **Context**; omit rationale that does not help reviewers
   understand the scope, behavior, or tradeoffs.
+- In a PR's automated test plan, describe the coverage added or changed: the
+  observable behaviors, contracts, boundaries, and regressions exercised. Omit
+  passing-test counts, timings, command transcripts, and routine local results;
+  CI reports execution status. Put verification outside CI's coverage in the
+  manual test plan, including relevant outcomes and remaining gaps.
 - Write ticket references and same-repository commit hashes without backticks so
   they autolink; use backticks for commands and code identifiers.
 - After a commit is pushed or a PR opened, default to new child commits. Rewrite
