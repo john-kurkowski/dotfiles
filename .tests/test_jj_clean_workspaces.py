@@ -163,8 +163,45 @@ class CleanupTest(unittest.TestCase):
         shutil.rmtree(root)
         root.mkdir()
         (root / "keep.txt").write_text("keep me\n")
-        with self.assertRaisesRegex(ValueError, "has no .jj"):
-            self.invoke()
+        output = self.invoke(answer="\n")
+
+        self.assertIn(str(root), output)
+        self.assertIn("missing .jj/repo: cannot snapshot", output)
+        self.assertEqual((root / "keep.txt").read_text(), "keep me\n")
+        self.assertEqual({ws.name for ws in self.records()}, {"default", "old"})
+
+    def test_replacement_directory_does_not_block_batch(self):
+        replacement = self.workspace("replacement")
+        removable = self.workspace("removable")
+        shutil.rmtree(replacement / ".jj")
+        (replacement / "keep.txt").write_text("keep me\n")
+
+        output = self.invoke(answer="\nyes\n")
+
+        self.assertIn('Removed "removable"', output)
+        self.assertFalse(removable.exists())
+        self.assertEqual((replacement / "keep.txt").read_text(), "keep me\n")
+        self.assertEqual({ws.name for ws in self.records()}, {"default", "replacement"})
+
+    def test_replacement_directory_can_be_removed_with_explicit_confirmation(self):
+        root = self.workspace()
+        shutil.rmtree(root / ".jj")
+        (root / "leftover.txt").write_text("leftover files\n")
+
+        self.invoke(answer="delete\nyes\n")
+
+        self.assertFalse(root.exists())
+        self.assertEqual([ws.name for ws in self.records()], ["default"])
+
+    def test_workspace_missing_repo_link_reaches_review(self):
+        root = self.workspace()
+        (root / ".jj" / "repo").unlink()
+        (root / "keep.txt").write_text("keep me\n")
+
+        output = self.invoke(answer="\n")
+
+        self.assertIn(str(root), output)
+        self.assertIn("missing .jj/repo: cannot snapshot", output)
         self.assertEqual((root / "keep.txt").read_text(), "keep me\n")
         self.assertEqual({ws.name for ws in self.records()}, {"default", "old"})
 

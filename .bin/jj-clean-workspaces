@@ -5,6 +5,7 @@ Run from a jj repository; requires Python 3.10+, jj 0.38+ and fzf.
 Tab toggles selection, Ctrl-A selects all, Ctrl-D clears, Enter reviews the batch.
 Default and current workspaces are excluded. One confirmation deletes the batch,
 including ignored files; missing roots are only forgotten.
+Review directories with missing or incomplete .jj metadata separately before deleting them without a snapshot.
 
 Age uses the recorded working-copy commit timestamp, not filesystem activity.
 Unmerged counts non-empty ancestors outside --base (default: trunk()), using
@@ -17,6 +18,7 @@ import argparse
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -50,11 +52,15 @@ class _Workspace:
     timestamp: int
     root: Path | None
     unmerged: int
+    unsnapshottable_directory: tuple[int, int] | None = None
 
     def row(self, index, now):
         """Render a picker row with a hidden identity and escaped display fields."""
         days = max(0, int((now - self.timestamp) // 86400))
         directory = str(self.root) if self.root else "(missing root: forget only)"
+        if self.unsnapshottable_directory:
+            directory += " (missing .jj/repo: cannot snapshot)"
+
         # JSON escaping keeps control characters out of the terminal and row protocol.
         return (
             f"{index}\t{json.dumps(self.name, ensure_ascii=False)}\t"
@@ -62,17 +68,40 @@ class _Workspace:
         )
 
 
+def _missing_workspace_metadata(root):
+    metadata = root / ".jj"
+    try:
+        info = metadata.lstat()
+    except FileNotFoundError:
+        return True
+
+    # A symlink or malformed metadata entry needs normal validation.
+    if not stat.S_ISDIR(info.st_mode):
+        return False
+    try:
+        (metadata / "repo").lstat()
+    except FileNotFoundError:
+        return True
+    return False
+
+
 def _workspaces(base):
     result = []
     for line in _jj("workspace", "list", "--template", TEMPLATE).splitlines():
         name, commit, timestamp, root = map(json.loads, line.split("\t"))
         directory = Path(root) if root else None
+        unsnapshottable_directory = None
         if directory is not None:
             try:
                 # Missing directories are forget-only; retain symlinks for validation.
-                directory.lstat()
+                info = directory.lstat()
             except FileNotFoundError:
                 directory = None
+            else:
+                if stat.S_ISDIR(info.st_mode) and _missing_workspace_metadata(
+                    directory
+                ):
+                    unsnapshottable_directory = (info.st_dev, info.st_ino)
         count = int(
             _jj("log", "--count", "--revision", f"(::{commit} ~ ::({base})) ~ empty()")
         )
@@ -83,6 +112,7 @@ def _workspaces(base):
                 int(timestamp),
                 directory,
                 count,
+                unsnapshottable_directory,
             )
         )
     return result
@@ -98,6 +128,17 @@ def _validate_directory(workspace, protected):
         return
     if any(_contains(root, path) for path in protected):
         raise ValueError(f"Refusing to delete protected directory: {root}")
+    if workspace.unsnapshottable_directory:
+        info = root.lstat()
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or root.resolve() != root
+            or (info.st_dev, info.st_ino) != workspace.unsnapshottable_directory
+            or not _missing_workspace_metadata(root)
+        ):
+            raise ValueError(f"Workspace directory changed: {root}")
+        return
+
     if root.is_symlink() or not (root / ".jj").is_dir():
         raise ValueError(f"Workspace directory changed or has no .jj: {root}")
     actual = Path(_jj("workspace", "root", repository=root)).resolve()
@@ -195,12 +236,11 @@ def main():
         print("Cancelled; no workspaces deleted.")
         return
     selected = _prepare_selection(selected, args.base, protected)
-    _delete_selected(selected, args.base, protected)
+    if selected:
+        _delete_selected(selected, args.base, protected)
 
 
 def _prepare_selection(selected, base, protected):
-    for ws in selected:
-        _validate_directory(ws, protected)
     roots = [ws.root for ws in selected if ws.root]
     if any(_contains(a, b) for i, a in enumerate(roots) for b in roots[i + 1 :]) or any(
         _contains(b, a) for i, a in enumerate(roots) for b in roots[i + 1 :]
@@ -208,10 +248,14 @@ def _prepare_selection(selected, base, protected):
         raise ValueError(
             "Selected workspace directories overlap; select them separately."
         )
+
+    for ws in selected:
+        _validate_directory(ws, protected)
+
     # Snapshot selected working copies before confirmation so tracked on-disk changes
     # are retained in jj history. Ignored files will still be removed with the directory.
     for ws in selected:
-        if ws.root:
+        if ws.root and not ws.unsnapshottable_directory:
             # Recovery reconciles stale checkout state while preserving local changes.
             # It is harmless for fresh workspaces and avoids parsing jj error messages.
             _jj(
@@ -224,12 +268,13 @@ def _prepare_selection(selected, base, protected):
             _jj("status", repository=ws.root, snapshot=True)
     refreshed = {ws.name: ws for ws in _workspaces(base)}
     if any(
-        refreshed.get(ws.name) is None or refreshed[ws.name].root != ws.root
+        refreshed.get(ws.name) is None
+        or refreshed[ws.name].root != ws.root
+        or refreshed[ws.name].unsnapshottable_directory != ws.unsnapshottable_directory
         for ws in selected
     ):
         raise ValueError("Workspace directories changed while snapshotting; run again.")
-    selected = [refreshed[ws.name] for ws in selected]
-    return selected
+    return [refreshed[ws.name] for ws in selected]
 
 
 def _delete_selected(selected, base, protected):
@@ -240,6 +285,20 @@ def _delete_selected(selected, base, protected):
         "Unmerged counts are non-empty ancestors outside the base; ignored files are deleted."
     )
     with open("/dev/tty", "w") as prompt, open("/dev/tty") as reply:
+        without_snapshot = [ws for ws in selected if ws.unsnapshottable_directory]
+        if without_snapshot:
+            prompt.write(
+                f"Include {len(without_snapshot)} directory(s) with missing workspace metadata? "
+                "Their files cannot be snapshotted. Type 'delete' to include them: "
+            )
+            prompt.flush()
+            if reply.readline().strip() != "delete":
+                selected = [ws for ws in selected if not ws.unsnapshottable_directory]
+
+        if not selected:
+            print("Cancelled; no workspaces deleted.")
+            return
+
         prompt.write(f"Delete {len(selected)} workspace(s)? [y/N] ")
         prompt.flush()
         if reply.readline().strip().lower() not in ("y", "yes"):
